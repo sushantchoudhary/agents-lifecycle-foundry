@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+ENV/
+.Python
+pip-wheel-metadata/
+
+# Coverage
+.coverage
+coverage.xml
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+
+# Evaluation results — generated at runtime, never committed
+eval/results/*.json
+!eval/results/.gitkeep
+
+# Environment and secrets — NEVER commit these
+.env
+.env.*
+*.env
+azure.env
+.azure/
+
+# Azure Developer CLI
+.azure/
+
+# Docker
+*.tar
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Bicep compilation artefacts
+*.json.bak
+infra/**/*.json
+
+# Node (if any tooling is added)
+node_modules/

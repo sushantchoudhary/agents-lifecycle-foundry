@@ -1,0 +1,392 @@
+# .github/workflows/github-actions-pipeline.yml
+#
+# CI/CD for AI Agents on Microsoft Foundry
+# Reference implementation: four-stage pipeline (CI Build, CI Evaluate, CD Dev, CD Test, CD Prod)
+#
+# Security:
+#   - OIDC Workload Identity Federation — no long-lived Azure credentials stored
+#   - Per-environment secrets scoped via GitHub Environments
+#   - Evaluation quality gates enforced before every promotion step
+#   - Mandatory human approval before production deployment
+#
+# Required GitHub secrets (configure in repo Settings → Environments):
+#   AZURE_CLIENT_ID          — App registration / managed identity client ID
+#   AZURE_TENANT_ID          — Azure AD tenant ID
+#   AZURE_SUBSCRIPTION_ID    — Azure subscription ID
+#   FOUNDRY_ENDPOINT_DEV     — Dev Foundry project endpoint URL
+#   FOUNDRY_ENDPOINT_TEST    — Test Foundry project endpoint URL
+#   FOUNDRY_ENDPOINT_PROD    — Production Foundry project endpoint URL
+#   AZURE_CONTAINER_REGISTRY — ACR login server (e.g. myregistry.azurecr.io)
+#   APPLICATIONINSIGHTS_CONNECTION_STRING — (optional) App Insights
+
+name: CI/CD — Foundry Agent Lifecycle
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "Skip unit/tool tests (emergency deploy only)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write   # Required for OIDC
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PYTHON_VERSION: "3.11"
+  IMAGE_NAME: myagent
+  AGENT_NAME: my-enterprise-agent
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 1: CI Build — lint, security scan, schema validation, unit + tool tests
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+  ci-build:
+    name: "CI Build"
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.meta.outputs.image-tag }}
+      git-sha: ${{ steps.meta.outputs.git-sha }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Set build metadata
+        id: meta
+        run: |
+          SHA="${{ github.sha }}"
+          SHORT_SHA="${SHA:0:8}"
+          echo "git-sha=${SHA}" >> $GITHUB_OUTPUT
+          echo "image-tag=${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "GIT_SHA=${SHA}" >> $GITHUB_ENV
+          echo "BUILD_NUMBER=${{ github.run_number }}" >> $GITHUB_ENV
+
+      # ── Static checks ────────────────────────────────────────────────────────
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Security scan (bandit)
+        run: bandit -r src/ scripts/ -ll --exit-zero
+
+      - name: Validate agent configuration
+        run: |
+          python scripts/validate_agent_config.py \
+            --config agent.yaml
+
+      # ── Tests ────────────────────────────────────────────────────────────────
+      - name: Run unit tests
+        if: ${{ !inputs.skip_tests }}
+        run: pytest tests/unit/ -v --tb=short --cov=src --cov-report=xml
+
+      - name: Run tool tests
+        if: ${{ !inputs.skip_tests }}
+        run: pytest tests/tools/ -v --tb=short
+
+      - name: Upload coverage report
+        if: ${{ !inputs.skip_tests }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+      # ── Docker build (hosted agents only) ───────────────────────────────────
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false   # Only push after eval gates pass
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.image-tag }}
+            ${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          outputs: type=docker,dest=/tmp/agent-image.tar
+
+      - name: Upload image artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-image
+          path: /tmp/agent-image.tar
+          retention-days: 1
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 2: CI Evaluate — evaluation gate (quality, safety, performance)
+# ─────────────────────────────────────────────────────────────────────────────
+  ci-evaluate:
+    name: "CI Evaluate"
+    runs-on: ubuntu-latest
+    needs: ci-build
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run evaluation against golden dataset
+        run: |
+          python scripts/run_evaluations.py \
+            --dataset eval/datasets/golden_set.jsonl \
+            --output  eval/results/results.json
+        # FOUNDRY_ENDPOINT is optional here; MockAgentRunner is used in CI
+        # when no live endpoint is configured. Set the secret to run against
+        # a real dev agent for stronger signal.
+        env:
+          FOUNDRY_ENDPOINT: ""   # Leave blank to use mock runner in CI
+
+      - name: Enforce evaluation gates
+        run: |
+          python scripts/check_eval_gates.py \
+            --results                eval/results/results.json \
+            --env                    ci \
+            --max-hallucination      0.05 \
+            --min-task-completion    0.90 \
+            --max-latency-p95        4000
+
+      - name: Upload evaluation results
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-eval-results
+          path: eval/results/results.json
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 3: CD Dev — deploy vNext to Dev Foundry project + smoke tests
+# Runs on main branch only (not PRs)
+# ─────────────────────────────────────────────────────────────────────────────
+  cd-dev:
+    name: "CD — Deploy to Dev"
+    runs-on: ubuntu-latest
+    needs: [ci-build, ci-evaluate]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    environment: dev
+    outputs:
+      agent-version: ${{ steps.deploy.outputs.agent-version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Download image artefact
+        uses: actions/download-artifact@v4
+        with:
+          name: agent-image
+          path: /tmp
+
+      - name: Load and push container image to ACR
+        run: |
+          docker load --input /tmp/agent-image.tar
+          az acr login --name ${{ secrets.AZURE_CONTAINER_REGISTRY }}
+          docker tag ${{ env.IMAGE_NAME }}:${{ needs.ci-build.outputs.image-tag }} \
+            ${{ secrets.AZURE_CONTAINER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.ci-build.outputs.image-tag }}
+          docker push \
+            ${{ secrets.AZURE_CONTAINER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.ci-build.outputs.image-tag }}
+
+      - name: Deploy agent to Dev
+        id: deploy
+        run: |
+          AGENT_VERSION=$(python scripts/deploy_agent.py \
+            --env              dev \
+            --image            ${{ secrets.AZURE_CONTAINER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.ci-build.outputs.image-tag }} \
+            --foundry-endpoint ${{ secrets.FOUNDRY_ENDPOINT_DEV }} \
+            --agent-config     agent.yaml \
+            --git-sha          ${{ needs.ci-build.outputs.git-sha }} \
+            --smoke-test)
+          echo "agent-version=${AGENT_VERSION}" >> $GITHUB_OUTPUT
+        env:
+          GIT_SHA: ${{ needs.ci-build.outputs.git-sha }}
+
+      - name: Run Dev evaluation gate
+        run: |
+          python scripts/run_evaluations.py \
+            --dataset eval/datasets/golden_set.jsonl \
+            --output  eval/results/dev-results.json \
+            --endpoint ${{ secrets.FOUNDRY_ENDPOINT_DEV }}
+
+          python scripts/check_eval_gates.py \
+            --results             eval/results/dev-results.json \
+            --env                 dev \
+            --max-hallucination   0.05 \
+            --min-task-completion 0.90 \
+            --max-latency-p95     4000
+
+      - name: Upload Dev evaluation results
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-eval-results
+          path: eval/results/dev-results.json
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 4: CD Test — promote to Test/QA + scenario tests + human approval gate
+# ─────────────────────────────────────────────────────────────────────────────
+  cd-test:
+    name: "CD — Promote to Test"
+    runs-on: ubuntu-latest
+    needs: cd-dev
+    environment: test    # GitHub Environment with required reviewer(s)
+    outputs:
+      agent-version: ${{ steps.promote.outputs.agent-version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Promote agent version to Test
+        id: promote
+        run: |
+          AGENT_VERSION=$(python scripts/promote_agent.py \
+            --from-env         dev \
+            --to-env           test \
+            --agent-version    ${{ needs.cd-dev.outputs.agent-version }} \
+            --foundry-endpoint ${{ secrets.FOUNDRY_ENDPOINT_TEST }} \
+            --source-endpoint  ${{ secrets.FOUNDRY_ENDPOINT_DEV }})
+          echo "agent-version=${AGENT_VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Run scenario evaluation
+        run: |
+          python scripts/run_evaluations.py \
+            --dataset eval/datasets/scenario_set.jsonl \
+            --output  eval/results/test-results.json \
+            --endpoint ${{ secrets.FOUNDRY_ENDPOINT_TEST }}
+
+      - name: Enforce Test evaluation gates (tighter thresholds)
+        run: |
+          python scripts/check_eval_gates.py \
+            --results              eval/results/test-results.json \
+            --env                  test \
+            --max-hallucination    0.04 \
+            --min-task-completion  0.93 \
+            --max-latency-p95      3500
+
+      - name: Upload Test evaluation results
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-eval-results
+          path: eval/results/test-results.json
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 5: CD Production — required reviewer approval + enable endpoint
+# ─────────────────────────────────────────────────────────────────────────────
+  cd-prod:
+    name: "CD — Promote to Production"
+    runs-on: ubuntu-latest
+    needs: cd-test
+    environment: prod    # GitHub Environment with required reviewer + protection rules
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Promote agent version to Production
+        id: promote
+        run: |
+          AGENT_VERSION=$(python scripts/promote_agent.py \
+            --from-env         test \
+            --to-env           prod \
+            --agent-version    ${{ needs.cd-test.outputs.agent-version }} \
+            --foundry-endpoint ${{ secrets.FOUNDRY_ENDPOINT_PROD }} \
+            --source-endpoint  ${{ secrets.FOUNDRY_ENDPOINT_TEST }})
+          echo "agent-version=${AGENT_VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Enable production endpoint
+        run: |
+          python scripts/enable_agent_endpoint.py \
+            --agent-version    ${{ steps.promote.outputs.agent-version }} \
+            --foundry-endpoint ${{ secrets.FOUNDRY_ENDPOINT_PROD }} \
+            --env              prod
+        env:
+          APPLICATIONINSIGHTS_CONNECTION_STRING: ${{ secrets.APPLICATIONINSIGHTS_CONNECTION_STRING }}
+
+      - name: Post-deploy smoke test
+        run: |
+          python scripts/deploy_agent.py \
+            --env              prod \
+            --foundry-endpoint ${{ secrets.FOUNDRY_ENDPOINT_PROD }} \
+            --agent-config     agent.yaml \
+            --smoke-test \
+            --dry-run
+
+      - name: Tag release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "release-${{ github.run_number }}" \
+            -m "Production deployment #${{ github.run_number }} — agent: ${{ steps.promote.outputs.agent-version }}"
+          git push origin "release-${{ github.run_number }}"

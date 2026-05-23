@@ -1,0 +1,414 @@
+# azure-devops/azure-devops-pipeline.yml
+#
+# CI/CD for AI Agents on Microsoft Foundry — Azure DevOps Pipeline
+# Mirrors the GitHub Actions pipeline with ADO-native constructs:
+#   - ADO Environments with required approvers (replaces GitHub Environments)
+#   - Variable groups per environment (replaces GitHub Secrets per Environment)
+#   - Workload Identity Federation service connection (no stored credentials)
+#
+# Required variable groups (Library → Variable groups):
+#   foundry-dev   : FOUNDRY_ENDPOINT_DEV, AZURE_CONTAINER_REGISTRY
+#   foundry-test  : FOUNDRY_ENDPOINT_TEST
+#   foundry-prod  : FOUNDRY_ENDPOINT_PROD, APPLICATIONINSIGHTS_CONNECTION_STRING
+#
+# Required service connection:
+#   azure-oidc-connection — Azure Resource Manager with Workload Identity Federation
+#
+# Required ADO Environments (with required approvers):
+#   dev, test, prod
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    exclude:
+      - docs/**
+      - "*.md"
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  pythonVersion: "3.11"
+  imageName: "myagent"
+  agentName: "my-enterprise-agent"
+  # imageTag is set dynamically in the build stage
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 1: CI Build
+# ─────────────────────────────────────────────────────────────────────────────
+stages:
+  - stage: CIBuild
+    displayName: "CI — Build & Validate"
+    jobs:
+      - job: Build
+        displayName: "Build, lint, test"
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(pythonVersion)
+            displayName: "Use Python $(pythonVersion)"
+
+          - script: pip install -r requirements.txt
+            displayName: "Install dependencies"
+
+          - script: |
+              SHORT_SHA="${BUILD_SOURCEVERSION:0:8}"
+              echo "##vso[task.setvariable variable=imageTag]${SHORT_SHA}"
+              echo "##vso[task.setvariable variable=imageTag;isOutput=true]${SHORT_SHA}"
+              echo "##vso[task.setvariable variable=gitSha]${BUILD_SOURCEVERSION}"
+            displayName: "Set build metadata"
+            name: meta
+
+          # Static checks
+          - script: ruff check .
+            displayName: "Lint (ruff)"
+
+          - script: bandit -r src/ scripts/ -ll --exit-zero
+            displayName: "Security scan (bandit)"
+
+          - script: |
+              python scripts/validate_agent_config.py --config agent.yaml
+            displayName: "Validate agent configuration"
+
+          # Tests
+          - script: |
+              pytest tests/unit/ -v --tb=short \
+                --cov=src --cov-report=xml --cov-report=html
+            displayName: "Unit tests"
+
+          - script: |
+              pytest tests/tools/ -v --tb=short
+            displayName: "Tool tests"
+
+          - task: PublishCodeCoverageResults@2
+            inputs:
+              summaryFileLocation: coverage.xml
+            displayName: "Publish coverage"
+
+          # Docker build
+          - task: Docker@2
+            displayName: "Build container image"
+            inputs:
+              command: build
+              dockerfile: Dockerfile
+              arguments: >
+                --tag $(imageName):$(imageTag)
+                --tag $(imageName):latest
+                --cache-from $(imageName):latest
+
+          - script: |
+              docker save $(imageName):$(imageTag) \
+                -o $(Build.ArtifactStagingDirectory)/agent-image.tar
+            displayName: "Export image to tar"
+
+          - publish: $(Build.ArtifactStagingDirectory)/agent-image.tar
+            artifact: agent-image
+            displayName: "Publish image artefact"
+
+          - publish: eval/
+            artifact: eval-datasets
+            displayName: "Publish eval datasets"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 2: CI Evaluate
+# ─────────────────────────────────────────────────────────────────────────────
+  - stage: CIEvaluate
+    displayName: "CI — Evaluation Gate"
+    dependsOn: CIBuild
+
+    jobs:
+      - job: Evaluate
+        displayName: "Run eval + enforce gates"
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - checkout: self
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(pythonVersion)
+
+          - script: pip install -r requirements.txt
+            displayName: "Install dependencies"
+
+          - download: current
+            artifact: eval-datasets
+            displayName: "Download eval datasets"
+
+          - script: |
+              mkdir -p eval/results
+              python scripts/run_evaluations.py \
+                --dataset eval/datasets/golden_set.jsonl \
+                --output  eval/results/results.json
+            displayName: "Run evaluation"
+            env:
+              FOUNDRY_ENDPOINT: ""   # Mock runner in CI; set to real endpoint if available
+
+          - script: |
+              python scripts/check_eval_gates.py \
+                --results              eval/results/results.json \
+                --env                  ci \
+                --max-hallucination    0.05 \
+                --min-task-completion  0.90 \
+                --max-latency-p95      4000
+            displayName: "Enforce CI evaluation gates"
+
+          - publish: eval/results/results.json
+            artifact: ci-eval-results
+            displayName: "Publish CI eval results"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 3: CD Dev
+# ─────────────────────────────────────────────────────────────────────────────
+  - stage: CDDev
+    displayName: "CD — Deploy to Dev"
+    dependsOn: CIEvaluate
+    condition: >
+      and(
+        succeeded(),
+        eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      )
+
+    variables:
+      - group: foundry-dev
+
+    jobs:
+      - deployment: DeployDev
+        displayName: "Deploy to Dev Foundry project"
+        pool:
+          vmImage: ubuntu-latest
+        environment: dev    # ADO Environment — add approval check here if desired for dev
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: UsePythonVersion@0
+                  inputs:
+                    versionSpec: $(pythonVersion)
+
+                - script: pip install -r requirements.txt
+                  displayName: "Install dependencies"
+
+                - task: AzureCLI@2
+                  displayName: "Login to ACR and push image"
+                  inputs:
+                    azureSubscription: azure-oidc-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      SHORT_SHA="${BUILD_SOURCEVERSION:0:8}"
+                      docker load --input $(Pipeline.Workspace)/agent-image/agent-image.tar
+                      az acr login --name $(AZURE_CONTAINER_REGISTRY)
+                      docker tag $(imageName):${SHORT_SHA} \
+                        $(AZURE_CONTAINER_REGISTRY)/$(imageName):${SHORT_SHA}
+                      docker push $(AZURE_CONTAINER_REGISTRY)/$(imageName):${SHORT_SHA}
+                      echo "##vso[task.setvariable variable=imageTag]${SHORT_SHA}"
+
+                - task: AzureCLI@2
+                  displayName: "Deploy agent to Dev"
+                  name: deploy
+                  inputs:
+                    azureSubscription: azure-oidc-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      SHORT_SHA="${BUILD_SOURCEVERSION:0:8}"
+                      AGENT_VERSION=$(python scripts/deploy_agent.py \
+                        --env              dev \
+                        --image            $(AZURE_CONTAINER_REGISTRY)/$(imageName):${SHORT_SHA} \
+                        --foundry-endpoint $(FOUNDRY_ENDPOINT_DEV) \
+                        --agent-config     agent.yaml \
+                        --git-sha          $(Build.SourceVersion) \
+                        --smoke-test)
+                      echo "##vso[task.setvariable variable=agentVersion;isOutput=true]${AGENT_VERSION}"
+                  env:
+                    GIT_SHA: $(Build.SourceVersion)
+
+                - task: AzureCLI@2
+                  displayName: "Dev evaluation gate"
+                  inputs:
+                    azureSubscription: azure-oidc-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      mkdir -p eval/results
+                      python scripts/run_evaluations.py \
+                        --dataset  eval/datasets/golden_set.jsonl \
+                        --output   eval/results/dev-results.json \
+                        --endpoint $(FOUNDRY_ENDPOINT_DEV)
+
+                      python scripts/check_eval_gates.py \
+                        --results              eval/results/dev-results.json \
+                        --env                  dev \
+                        --max-hallucination    0.05 \
+                        --min-task-completion  0.90 \
+                        --max-latency-p95      4000
+
+                - publish: eval/results/dev-results.json
+                  artifact: dev-eval-results
+                  displayName: "Publish Dev eval results"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 4: CD Test — requires ADO Environment approval gate
+# ─────────────────────────────────────────────────────────────────────────────
+  - stage: CDTest
+    displayName: "CD — Promote to Test"
+    dependsOn: CDDev
+
+    variables:
+      - group: foundry-test
+      - group: foundry-dev
+      - name: devAgentVersion
+        value: $[ stageDependencies.CDDev.DeployDev.outputs['DeployDev.deploy.agentVersion'] ]
+
+    jobs:
+      - deployment: PromoteTest
+        displayName: "Promote to Test Foundry project"
+        pool:
+          vmImage: ubuntu-latest
+        environment: test   # ADO Environment — configure required approvers here
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: UsePythonVersion@0
+                  inputs:
+                    versionSpec: $(pythonVersion)
+
+                - script: pip install -r requirements.txt
+                  displayName: "Install dependencies"
+
+                - task: AzureCLI@2
+                  displayName: "Promote agent to Test"
+                  name: promote
+                  inputs:
+                    azureSubscription: azure-oidc-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      AGENT_VERSION=$(python scripts/promote_agent.py \
+                        --from-env         dev \
+                        --to-env           test \
+                        --agent-version    $(devAgentVersion) \
+                        --foundry-endpoint $(FOUNDRY_ENDPOINT_TEST) \
+                        --source-endpoint  $(FOUNDRY_ENDPOINT_DEV))
+                      echo "##vso[task.setvariable variable=testAgentVersion;isOutput=true]${AGENT_VERSION}"
+
+                - task: AzureCLI@2
+                  displayName: "Scenario evaluation + Test gates"
+                  inputs:
+                    azureSubscription: azure-oidc-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      mkdir -p eval/results
+                      python scripts/run_evaluations.py \
+                        --dataset  eval/datasets/scenario_set.jsonl \
+                        --output   eval/results/test-results.json \
+                        --endpoint $(FOUNDRY_ENDPOINT_TEST)
+
+                      python scripts/check_eval_gates.py \
+                        --results              eval/results/test-results.json \
+                        --env                  test \
+                        --max-hallucination    0.04 \
+                        --min-task-completion  0.93 \
+                        --max-latency-p95      3500
+
+                - publish: eval/results/test-results.json
+                  artifact: test-eval-results
+                  displayName: "Publish Test eval results"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 5: CD Production — required reviewer approval (ADO Environment)
+# ─────────────────────────────────────────────────────────────────────────────
+  - stage: CDProd
+    displayName: "CD — Promote to Production"
+    dependsOn: CDTest
+
+    variables:
+      - group: foundry-prod
+      - group: foundry-test
+      - name: testAgentVersion
+        value: $[ stageDependencies.CDTest.PromoteTest.outputs['PromoteTest.promote.testAgentVersion'] ]
+
+    jobs:
+      - deployment: PromoteProd
+        displayName: "Promote to Production Foundry project"
+        pool:
+          vmImage: ubuntu-latest
+        environment: prod   # ADO Environment — REQUIRED reviewers configured here
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: UsePythonVersion@0
+                  inputs:
+                    versionSpec: $(pythonVersion)
+
+                - script: pip install -r requirements.txt
+                  displayName: "Install dependencies"
+
+                - task: AzureCLI@2
+                  displayName: "Promote agent to Production"
+                  name: promote
+                  inputs:
+                    azureSubscription: azure-oidc-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      AGENT_VERSION=$(python scripts/promote_agent.py \
+                        --from-env         test \
+                        --to-env           prod \
+                        --agent-version    $(testAgentVersion) \
+                        --foundry-endpoint $(FOUNDRY_ENDPOINT_PROD) \
+                        --source-endpoint  $(FOUNDRY_ENDPOINT_TEST))
+                      echo "##vso[task.setvariable variable=prodAgentVersion;isOutput=true]${AGENT_VERSION}"
+
+                - task: AzureCLI@2
+                  displayName: "Enable production endpoint"
+                  inputs:
+                    azureSubscription: azure-oidc-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      PROD_VERSION=$(promote.prodAgentVersion)
+                      python scripts/enable_agent_endpoint.py \
+                        --agent-version    "${PROD_VERSION}" \
+                        --foundry-endpoint $(FOUNDRY_ENDPOINT_PROD) \
+                        --env              prod
+                  env:
+                    APPLICATIONINSIGHTS_CONNECTION_STRING: $(APPLICATIONINSIGHTS_CONNECTION_STRING)
+
+                - task: AzureCLI@2
+                  displayName: "Post-deploy production smoke test"
+                  inputs:
+                    azureSubscription: azure-oidc-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      python scripts/deploy_agent.py \
+                        --env              prod \
+                        --foundry-endpoint $(FOUNDRY_ENDPOINT_PROD) \
+                        --agent-config     agent.yaml \
+                        --smoke-test \
+                        --dry-run

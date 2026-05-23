@@ -1,0 +1,22 @@
+# CODEOWNERS — GitHub code ownership for required review gates.
+# Paths listed here require approval from the specified teams/users
+# before a PR can be merged, enforcing the governance layer.
+
+# Default owners for all files
+*                           @your-org/ai-platform-team
+
+# Agent definition — any change requires AI platform + security sign-off
+agent.yaml                  @your-org/ai-platform-team @your-org/security-team
+
+# Evaluation datasets — changes here affect gate thresholds; require ML lead
+eval/datasets/              @your-org/ai-platform-team @your-org/ml-leads
+
+# Gate thresholds — must be reviewed by ML leads before changes land
+scripts/check_eval_gates.py @your-org/ml-leads @your-org/ai-platform-team
+
+# Infrastructure — IaC changes require cloud engineering review
+infra/                      @your-org/cloud-engineering @your-org/ai-platform-team
+
+# Pipeline definitions — CI/CD changes require DevOps + security review
+.github/                    @your-org/devops-team @your-org/security-team
+azure-devops/               @your-org/devops-team @your-org/security-team

@@ -1,0 +1,32 @@
+# Core Azure AI / Foundry SDKs
+azure-ai-projects>=1.0.0b9
+azure-ai-evaluation>=1.0.0b6
+azure-identity>=1.17.0
+azure-mgmt-cognitiveservices>=13.5.0
+
+# Agent frameworks (Foundry supports all three)
+semantic-kernel>=1.6.0
+langchain>=0.2.0
+langchain-openai>=0.1.0
+openai>=1.35.0
+
+# Observability
+opentelemetry-sdk>=1.24.0
+opentelemetry-exporter-otlp>=1.24.0
+azure-monitor-opentelemetry>=1.6.0
+
+# Static analysis (CI)
+ruff>=0.4.0
+bandit>=1.7.8
+
+# Testing
+pytest>=8.2.0
+pytest-asyncio>=0.23.0
+pytest-cov>=5.0.0
+pytest-mock>=3.14.0
+
+# Configuration and utilities
+pyyaml>=6.0.1
+jsonschema>=4.22.0
+rich>=13.7.0
+typer>=0.12.0

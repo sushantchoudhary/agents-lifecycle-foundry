@@ -1,0 +1,38 @@
+[project]
+name = "foundry-agents-lifecycle"
+version = "0.1.0"
+description = "CI/CD for AI Agents on Microsoft Foundry — reference implementation"
+requires-python = ">=3.11"
+readme = "README.md"
+license = { text = "MIT" }
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-select = ["I", "N", "UP", "B", "C4", "SIM"]
+ignore = ["B008", "N805"]
+exclude = [".venv", ".git", "infra"]
+
+[tool.ruff.per-file-ignores]
+"tests/**" = ["S101"]   # allow assert in tests
+
+[tool.bandit]
+skips = ["B101"]        # skip assert_used in tests
+exclude_dirs = [".venv", "tests"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "--tb=short -v --cov=src --cov-report=term-missing"
+
+[tool.coverage.run]
+source = ["src"]
+omit = ["*/tests/*", "src/agent/agent.py"]
+
+[tool.coverage.report]
+fail_under = 50
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "raise NotImplementedError",
+]
