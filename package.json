@@ -1,0 +1,13 @@
+{
+  "name": "foundry-agents-lifecycle",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "audit:skills": "tsx scripts/audit-foundry-skills.ts"
+  },
+  "devDependencies": {
+    "@cursor/sdk": "latest",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
